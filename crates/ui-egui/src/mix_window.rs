@@ -12,11 +12,13 @@ use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackI
 
 mod drop_notice;
 mod insert_drag;
+mod instrument_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
 mod route_context;
 mod routing;
+mod send_drag;
 mod sends;
 mod slots;
 
