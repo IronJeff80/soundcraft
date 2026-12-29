@@ -128,8 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             paste_to_current_automation
         ),
         cmd!(noundo "edit.play_timeline", "Play Timeline", ["Edit", "Selection"], None, "{} — plays the timeline selection", always, |e, _| {
-            let edit = &e.session().edit;
-            let r = if edit.link_timeline_edit { edit.selection } else { edit.timeline_selection };
+            let r = crate::playback_range(e.session());
             e.transport_requests.push(TransportRequest::Locate(r.start));
             e.transport_requests.push(TransportRequest::PlayRange(r));
             Ok(json!({"start": r.start, "end": r.end}))
@@ -165,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — moves each clip so its end meets the start of the next clip",
             has_selection,
-            |e, p| snap(e, p, true)
+            |e, p| snap(e, "edit.snap_next", p, true)
         ),
         cmd!(
             "edit.snap_previous",
@@ -174,7 +173,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — moves each clip so its start meets the end of the previous clip",
             has_selection,
-            |e, p| snap(e, p, false)
+            |e, p| snap(e, "edit.snap_previous", p, false)
         ),
         cmd!(
             "edit.copy_to_target_playlist",
@@ -447,7 +446,7 @@ fn fx_prefix(c: ClipId) -> String {
 }
 
 fn clip_effects(e: &mut Engine, p: &Value, copy: bool, remove: bool, id: &str) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let first = *ids.first().ok_or_else(|| bad(id, "select a clip"))?;
     if copy {
         let pre = fx_prefix(first);
@@ -473,7 +472,7 @@ fn clip_effects(e: &mut Engine, p: &Value, copy: bool, remove: bool, id: &str) -
 }
 
 fn paste_clip_effects(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.paste_clip_effects", p)?;
     if ids.is_empty() {
         return Err(bad("edit.paste_clip_effects", "select a clip"));
     }
@@ -652,8 +651,9 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         && let Some(h) = s.find_clip_mut(first)
                     {
                         h.trim_start_to(pos);
-                        ops::rebase_midi_start(h, first_start, ops::TimeCtx { tempo: &tempo, sr });
+                        let cut = ops::rebase_midi_start(h, first_start, ops::TimeCtx { tempo: &tempo, sr });
                         let earlier = tempo.samples_to_ticks(first_start, sr) - tempo.samples_to_ticks(h.start, sr);
+                        crate::clip_effects::cut_swing_start(s, first, cut);
                         // Restore Performance counts from the clip's start as well.
                         if let Some(kept) = s.midi_originals.get_mut(&first.0) {
                             kept.notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(earlier));
@@ -687,8 +687,12 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         let longer = !muted && part.end > h.end();
                         // Notes an earlier trim hid past the clip's end stay silent when it gets longer.
                         let old_end = first_tick_from(&tempo, sr, h.end()).saturating_sub(host_tick);
+                        // The notes that stay, as they were and as they are cut at the old end.
+                        let (mut was, mut now) = (Vec::new(), Vec::new());
                         if longer && let ClipContent::Midi { sequence } = &mut h.content {
+                            was.extend(sequence.notes.iter().filter(|n| n.start < old_end).copied());
                             retain_midi_window(sequence, i64::MIN..old_end);
+                            now.clone_from(&sequence.notes);
                         }
                         if let ClipContent::Midi { sequence } = &mut h.content {
                             sequence.notes.extend(held.iter().filter(|(to, _)| *to == i).map(|(_, note)| {
@@ -701,6 +705,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         if longer {
                             h.trim_end_to(part.end);
                         }
+                        crate::clip_effects::follow_swing(s, hid, (&was, &now), (&[], &[]));
                     }
                     for (range, window) in beside {
                         let from = tempo.samples_to_ticks(range.start, sr);
@@ -870,7 +875,7 @@ fn marker_lane(e: &mut Engine, dir: i64, extend: bool) -> Result<Value> {
 
 fn space_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.space_clips";
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let gap = super::sample_amount_param(e, id, p, "gap")?.unwrap_or(0);
     let s2s = match str_param(p, "mode") {
         None | Some("end_to_start") => false,
@@ -905,8 +910,8 @@ fn space_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": moved, "gap": gap}))
 }
 
-fn snap(e: &mut Engine, p: &Value, next: bool) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+fn snap(e: &mut Engine, cmd: &str, p: &Value, next: bool) -> Result<Value> {
+    let ids = clip_ids_param(e, cmd, p)?;
     let s = e.session_mut();
     let mut order: Vec<(ClipId, Samples)> = ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, c.start))).collect();
     // Snap the clip nearest the destination first so neighbours stay put.
@@ -974,7 +979,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
         }
         // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
         let placed = ops::paste(s, *t, r.start, &clips, r.len(), false).unwrap_or_default();
-        crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(placed));
+        crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(placed), r.start);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
         }
@@ -999,7 +1004,7 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     if target.is_empty() || target.start < 0 {
         return Err(bad(id, "make a timeline selection first"));
     }
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let Some((t, c)) = ids.iter().find_map(|cid| e.session().find_clip(*cid).filter(|(_, c)| c.is_audio()).map(|(t, c)| (t, c.clone()))) else {
         return Err(bad(id, "select an audio clip"));
     };
