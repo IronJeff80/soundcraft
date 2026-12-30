@@ -2548,6 +2548,7 @@ impl SoundApp {
                     self.edit_layout.follow_hold = false;
                     self.meters.clear();
                     self.main_meter = MeterDisplay::default();
+                    self.listen_meter = MeterDisplay::default();
                 }
                 TransportRequest::Play => {
                     if !self.is_playing() {
@@ -2702,6 +2703,8 @@ impl SoundApp {
                 }
             }
             feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
+            let listen = snap.listen.0;
+            feed_meter(&mut self.listen_meter, [listen[0], listen[1]], &listen, 0.0, dt);
             if ended {
                 self.pass_ended |= self.engine.transport.recording;
                 self.stop_play_unasked();
@@ -2727,6 +2730,7 @@ impl SoundApp {
                 feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
             }
             feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
+            feed_meter(&mut self.listen_meter, [0.0, 0.0], &[], 0.0, dt);
         }
     }
 }
@@ -3381,6 +3385,7 @@ mod tests {
             });
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
+            assert!(app.take_plan.is_none(), "{what}: the take is given up");
         }
         // Work that is gone changes nothing: the take still waits, so nothing is said about it.
         let mut gone = left[0].clone();
