@@ -70,6 +70,13 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     let s = app.engine.session();
     let painter = ui.painter().with_clip_rect(area);
     marker_notches(&painter.with_clip_rect(tl), s, tl, &app.edit_layout.rows);
+    // The left and right locators run through every track (#1969).
+    let (l, r) = soundcraft_engine::cmd::locators(&s.edit);
+    for x in [x_of(s, tl, l), x_of(s, tl, r)] {
+        if x >= tl.min.x && x <= tl.max.x {
+            painter.line_segment([pos2(x, tl.min.y), pos2(x, tl.max.y)], Stroke::new(1.0, t.text));
+        }
+    }
     let sel = s.edit.selection;
     // The insertion point blinks while playing too, standing still at its place
     // while the playhead (its own colour) moves on, like the incumbent.
@@ -97,7 +104,12 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     }
     if app.is_playing() {
         let x = x_of(s, tl, app.position());
-        painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.5, playhead_colour(&t, app.engine.transport.recording)));
+        let (ends, recording) = ([pos2(x, area.min.y), pos2(x, area.max.y)], app.engine.transport.recording);
+        if recording {
+            // The red alone doesn't stand out from the lanes.
+            painter.line_segment(ends, Stroke::new(3.5, t.insertion));
+        }
+        painter.line_segment(ends, Stroke::new(1.5, playhead_colour(&t, recording)));
     }
     // Outline of where a clip move lands (the lanes draw the clips themselves there). A copy
     // also marks each outline with a plus and shows the copy pointer, so it doesn't rest on colour.

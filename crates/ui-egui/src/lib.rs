@@ -29,6 +29,7 @@ pub mod dialogs;
 pub mod docking;
 pub mod edit_window;
 mod export;
+mod fader;
 pub mod fonts;
 pub mod framework;
 mod freeze;
@@ -134,9 +135,11 @@ pub struct UiState {
     pub recent_sessions: Vec<String>,
     /// The shortcuts the person changed, by command id (see `keymap`).
     pub shortcuts: keymap::Rebinds,
+    /// The named sets of shortcuts the person keeps, and the one in use (see `keymap::sets`).
+    pub shortcut_sets: keymap::Sets,
     /// While the Keyboard Shortcuts dialog is open: what Cancel there goes back to. Not saved.
     #[serde(skip)]
-    pub shortcut_edit: Option<keymap::Rebinds>,
+    pub shortcut_edit: Option<keymap::Before>,
     pub docking: docking::Workspace,
     #[serde(default = "docking::mix_default")]
     pub mix_docking: docking::Workspace,
@@ -168,8 +171,6 @@ pub struct UiState {
     pub mix_views: Vec<String>,
     /// Edit window track-header columns: io, inserts_ae, sends_ae, comments, color.
     pub edit_views: Vec<String>,
-    /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
-    pub track_tint: f32,
     /// Open plugin windows (track, slot), kept and reusable alike.
     pub plugin_windows: Vec<(TrackId, usize)>,
     /// Which of `plugin_windows` is the reusable one: a plain click on another insert shows that
@@ -304,7 +305,7 @@ pub struct UiState {
     pub video_fullscreen: bool,
     pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
-    /// The folder of impulse responses that the IR Reverb's window goes through: one for all
+    /// The folder of impulse responses that the Convolution Reverb's window goes through: one for all
     /// sessions, and not part of the layout.
     pub impulse_folder: String,
     /// The Workspace window's list: the column it is sorted by, and whether from the largest down.
@@ -330,6 +331,8 @@ pub struct UiState {
     pub kept_look: Option<look::CustomLook>,
     /// How the windows of the built-in plugins look (`ui.plugin_skin`).
     pub plugin_skins: skin::PluginSkins,
+    /// The presets with a star in the plugin windows' lists, by plugin id.
+    pub preset_favorites: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -381,6 +384,7 @@ impl Default for UiState {
         UiState {
             recent_sessions: Vec::new(),
             shortcuts: keymap::Rebinds::default(),
+            shortcut_sets: keymap::Sets::default(),
             shortcut_edit: None,
             docking: docking::edit_default(),
             mix_docking: docking::mix_default(),
@@ -405,7 +409,6 @@ impl Default for UiState {
             narrow_mix: false,
             mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "color".into()],
             edit_views: vec!["color".into()],
-            track_tint: 0.5,
             plugin_windows: Vec::new(),
             reusable_plugin_window: None,
             plugin_window_focus: plugin_windows::FocusRequests::default(),
@@ -489,6 +492,7 @@ impl Default for UiState {
             look_id: None,
             kept_look: None,
             plugin_skins: skin::PluginSkins::default(),
+            preset_favorites: std::collections::BTreeMap::new(),
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -815,12 +819,24 @@ type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, St
 /// A punch whose transport stopped while its input still takes in what the output played up to the
 /// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
 struct TakeTail {
+    /// After the input stops, wait for post-roll to end before placing a large take.
+    defer: bool,
     until: web_time::Instant,
     /// The input frames the take must hold to cover the punch as it is placed, and how long past
     /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).
     frames: Option<u64>,
     bound: web_time::Instant,
     end: TakeEnd,
+}
+
+/// A take an automatic punch-out has placed while its post-roll still plays: until the transport stops or goes
+/// elsewhere, Cancel Take takes it back.
+struct PostRollTake {
+    /// Its "Record" step, when it put anything in the session.
+    step: Option<u64>,
+    /// One take of this pass, to distinguish Undo from eviction of a live Record step.
+    number: Option<u64>,
+    files: Vec<std::path::PathBuf>,
 }
 
 /// How a record pass ended, as it was at that moment: a punch in its tail is finished on a later
@@ -1018,7 +1034,7 @@ pub struct SoundApp {
     midi_take_lost: u64,
     /// What the current pass has recorded so far, as the Edit window draws it.
     midi_preview: app::MidiPreview,
-    /// Per-track routes and the recording filter captured when this pass started.
+    /// Per-track routes, MIDI outputs and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The MIDI takes of the current pass that start or end during it: a track put in or taken
     /// out of record, or given another input.
@@ -1027,6 +1043,8 @@ pub struct SoundApp {
     pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
+    /// This pass must leave the edit selection alone when it stops.
+    auditioning: bool,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
@@ -1045,6 +1063,7 @@ pub struct SoundApp {
     arm_in_test: Option<ArmInTest>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
+    post_roll_take: Option<PostRollTake>,
     /// The last Stop couldn't read a take back, and its status says what becomes of it.
     take_unread: bool,
     /// The status Stop (or the failure that ended the recording) left about that take: a later fault
@@ -1106,6 +1125,12 @@ pub struct SoundApp {
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
     pub plugin_crash_notices: Vec<soundcraft_dsp::plugin_activity::Note>,
+    /// The session that was playing through installed plugins when an earlier run ended unexpectedly, until the person
+    /// has chosen how to go on. Every installed plugin is kept switched off meanwhile.
+    pub playback_crash: Option<String>,
+    /// What was last put on record about playback: whether audio was live, the document revision and the count of
+    /// plugins let go again (see `note_playback`).
+    playback_noted: (bool, u64, u64),
     /// Files given at launch or dropped on the window, opened once those notices were seen: a session among them may load the same
     /// plugin and crash again. A session being opened or asked about goes first, and drops them if it opens.
     /// Each with the roots it was given with, as in `Opening::after`.
@@ -1235,8 +1260,11 @@ pub struct SoundApp {
     /// The pointer/keyboard state of the last known UI phase. A hidden logic-only tick must not act
     /// on the previous pass's stale input.
     pointer_down: bool,
+    /// An Edit track's volume readout held a press at the end of the last pass. A release and a press in one pass then leave the
+    /// undo step open for that readout, which commits the release position into it before ending it.
+    edit_volume_press: bool,
     wants_keyboard: bool,
-    /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
+    /// Where a dropped audio file becomes a Convolution Reverb's response: its window, track and slot (last frame's rects).
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
@@ -1273,6 +1301,10 @@ pub struct SoundApp {
     pending_shots: Vec<control::PendingShot>,
     /// Session identity for screenshot/request binding; changes when the open session is replaced.
     doc_epoch: u64,
+    /// What the plugin windows' top rows keep between frames.
+    pub(crate) plugin_header: panels::plugin_header::HeaderState,
+    /// Hosted plugins' own editors inside a plugin window.
+    pub(crate) plugin_docks: panels::plugin_dock::Docks,
     /// Fresh viewport geometry from the host's raw input, including hidden logic-only ticks.
     host_geometry: Option<control::CaptureGeometry>,
     /// Monotonic host clock for transport simulation and frame pacing (never the UI input time).
@@ -1351,6 +1383,10 @@ pub struct SoundApp {
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
+    /// When a lost device last cancelled Record Ready (uptime), and what was lost: the other side of
+    /// the same device, lost a moment later, adds itself to that message instead of replacing it.
+    /// Cleared when the transport starts or the devices reopen.
+    record_ready_lost: Option<(f64, String)>,
     pub quit_requested: bool,
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.

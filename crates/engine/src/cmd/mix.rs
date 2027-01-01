@@ -1638,7 +1638,7 @@ fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track
     free.iter().position(|n| *n == best)
 }
 
-/// The plugin with any `params` given, checked before anything changes, on top of its default
+/// The plugin with any `params` given, checked before anything changes, on top of its starting
 /// parameters for a built-in one. A hosted plugin keeps its own initial state for the rest: the
 /// defaults it reports need not be what it loads with (#2681).
 /// `at` is the one track and slot it goes to; parameter text is then parsed by the live instance
@@ -1647,7 +1647,7 @@ fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate
     let mut ins = Insert::new(info.id);
     if !soundcraft_mix::is_third_party(info.id) {
         for pi in info.params {
-            ins.params.insert(pi.id.to_string(), pi.default);
+            ins.params.insert(pi.id.to_string(), info.start(pi));
         }
     }
     if let Some(params) = p.get("params") {
@@ -2158,9 +2158,9 @@ fn insert_audition(e: &mut Engine, p: &Value) -> Result<Value> {
 /// track's plugins. A move the command would refuse names none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let mut slots = match id {
-        "mix.load_plugin_preset" => match track_plugin_slot(e, p, id) {
+        "mix.load_plugin_preset" | "mix.set_plugin_settings" => match track_plugin_slot(e, p, id) {
             Ok((t, slot)) => match (plugin_ref(e.session(), t, slot, id), slot) {
-                (Ok(ins), _) if !super::plugin_presets::can_load(&ins.plugin, p) => Vec::new(),
+                (Ok(ins), _) if !super::plugin_presets::can_replace(id, &ins.plugin, p) => Vec::new(),
                 (Ok(ins), PluginSlot::Insert(slot)) => {
                     std::iter::once(t).chain(linked_plugin_tracks(e.session(), t, slot, &ins.plugin).0).map(|t| (t, slot)).collect()
                 }

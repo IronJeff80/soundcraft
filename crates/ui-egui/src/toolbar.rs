@@ -86,7 +86,7 @@ fn paint_fitted(p: &Painter, at: egui::Pos2, text: &str, sizes: [f32; 4], room: 
 /// Paints the word `text`, translated, beside a value: from `at`, its left edge and vertical centre, and at most `room`
 /// wide. Returns where it is.
 fn paint_label(p: &Painter, at: egui::Pos2, text: &str, size: f32, room: f32) -> Rect {
-    let ink = Tokens::current().counter_label;
+    let ink = Tokens::current().group_label;
     let galley = keys::word(p, crate::localization::text(text), regular, size, room, ink);
     let place = Align2::LEFT_CENTER.anchor_size(at, galley.size());
     p.galley(place.min, galley, ink);
@@ -610,13 +610,13 @@ fn increment(ui: &Ui, id: &str, r: Rect, note: Option<GridValue>, text: &str, na
     let t = Tokens::current();
     let mut left = r.min.x;
     if let Some(value @ GridValue::Note { .. }) = note {
-        draw_compact_note_icon(ui.painter(), r, value, t.counter_text);
+        draw_compact_note_icon(ui.painter(), r, value, t.group_text);
         left += 17.0;
     }
     let right = r.max.x - 14.0;
-    paint_fitted(ui.painter(), pos2(right, r.center().y), text, VALUE, right - left - 2.0, t.counter_text);
+    paint_fitted(ui.painter(), pos2(right, r.center().y), text, VALUE, right - left - 2.0, t.group_text);
     let arrow = Rect::from_center_size(pos2(r.max.x - 6.0, r.center().y), vec2(10.0, 10.0));
-    icons::draw(ui.painter(), arrow, "triangle_down", t.counter_label);
+    icons::draw(ui.painter(), arrow, "triangle_down", t.group_label);
     let resp = ui.interact(r, ui.scope_id().with(id), Sense::click());
     show_focus(ui.painter(), r, &resp);
     expose_menu_button(&resp, crate::localization::text(name));
@@ -851,6 +851,38 @@ fn menu_modifier(ui: &mut Ui, app: &mut SoundApp, cmd: &str, selected: bool, lab
     });
 }
 
+/// Whether a Record button is lit this frame: steadily while recording, and in Record Ready on
+/// and off twice a second, so a flashing Record button shows the transport is armed but not rolling.
+pub(crate) fn record_lit(app: &SoundApp, ctx: &egui::Context) -> bool {
+    if app.engine.transport.recording {
+        return true;
+    }
+    if !app.record_ready() {
+        return false;
+    }
+    let phase = ctx.input(|i| i.time) * 2.0;
+    ctx.request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
+    (phase as i64) % 2 == 0
+}
+
+/// The Record buttons' tooltip: they arm the transport; the keys that record at once, named for
+/// the OS the app runs on (asked at runtime, as the shortcuts do, so the web build in a Mac browser
+/// names Cmd+Space), or the keys `transport.record` was given instead.
+pub(crate) fn record_tip(mac: bool) -> std::borrow::Cow<'static, str> {
+    // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
+    let text = if mac { "Record Ready (record at once: F12 or Cmd+Space)" } else { "Record Ready (record at once: F12 or Ctrl+Space)" };
+    let shown = tip_with(text, "transport.record", Some("F12"), mac);
+    if shown == crate::localization::text(text) {
+        return shown;
+    }
+    let keys = crate::keymap::shown("transport.record", mac);
+    if keys.is_empty() {
+        crate::localization::text("Record Ready").into()
+    } else {
+        crate::localized_format!("Record Ready (record at once: {keys})", keys = keys).into()
+    }
+}
+
 /// Read the click's own modifiers, even if the keys are up by the end of the
 /// input pass. A keyboard or accessibility activation remains ordinary Play.
 fn play_click_modifiers(resp: &egui::Response) -> egui::Modifiers {
@@ -954,6 +986,8 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let playing = app.is_playing();
     let recording = app.engine.transport.recording;
+    let record_on = recording || app.record_ready();
+    let record_lit = record_lit(app, ui.ctx());
     let mac = ui.ctx().os().is_mac();
     const KEY: egui::Vec2 = vec2(30.0, LARGE[1]);
     /// From the left edge of a key to that of the next.
@@ -974,9 +1008,10 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
         play_button(app, &mut top, KEY, KeyFace { paint: large_face, off: |resp| off_fill(&Tokens::current(), resp.hovered()) });
         let (id, r) = top.allocate_space(KEY);
         // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-        let name = tip_with("Record (F12 or Cmd+Space)", "transport.record", Some("F12"), mac);
-        let resp = keys::button(id, &name).selected(recording).show_at(&mut top, r).response;
-        face(ui.painter(), r, &resp, if recording { t.record_on } else { off_fill(&t, resp.hovered()) }, corners);
+        // Its state for assistive technology holds while the button flashes.
+        let name = record_tip(mac);
+        let resp = keys::button(id, &name).selected(record_on).show_at(&mut top, r).response;
+        face(ui.painter(), r, &resp, if record_lit { t.record_on } else { off_fill(&t, resp.hovered()) }, corners);
         show_focus_round(ui.painter(), r, corners, &resp);
         icons::draw(ui.painter(), r.shrink(3.0), "record", t.rec);
         if let Some(why) = app.record_hint() {
@@ -985,7 +1020,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
             egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.caption(why));
         }
         if resp.clicked() {
-            let _ = app.run("transport.record", json!({}));
+            let _ = app.run("transport.record_ready", json!({}));
         }
         let mut bottom = key_row(ui, g, SMALL);
         bottom.spacing_mut().item_spacing.x = PITCH - KEY.x;
@@ -1112,7 +1147,7 @@ fn countoff_bars(app: &mut SoundApp, ui: &Ui, r: Rect, right: f32, bars: u32) {
     let label =
         |bars: u32| if bars == 1 { crate::localization::text("1 bar").to_owned() } else { crate::localized_format!("{bars} bars", bars = bars) };
     let text = label(bars);
-    paint_fitted(ui.painter(), pos2(right, r.min.y + 11.0), &text, SMALL_VALUE, right - r.min.x, t.counter_text);
+    paint_fitted(ui.painter(), pos2(right, r.min.y + 11.0), &text, SMALL_VALUE, right - r.min.x, t.group_text);
     let resp = ui.interact(r, ui.scope_id().with("countoff_bars"), Sense::click());
     show_focus(ui.painter(), r, &resp);
     expose_menu_button(&resp, crate::localization::text("Count Off Length"));
@@ -1136,7 +1171,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     let t = Tokens::current();
     // Measured with every digit a 4, Inter's widest: the box must not change width as the digits do.
     let widest = format!("{bpm:.4}").replace(|c: char| c.is_ascii_digit(), "4");
-    let w = ui.painter().layout_no_wrap(widest, regular(TEMPO_SIZE), t.counter_text).size().x;
+    let w = ui.painter().layout_no_wrap(widest, regular(TEMPO_SIZE), t.group_text).size().x;
     // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
     // and a selection often starts right of the last digit.
     let rect = Rect::from_min_max(pos2(right - w - 5.0, y - 9.5), pos2(right + 8.0, y + 9.5));
@@ -1144,7 +1179,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     let note = Rect::from_center_size(pos2(right - w - 12.0, y), vec2(12.0, 12.0));
     // A longer word takes the note's place.
     if label.max.x <= note.min.x {
-        icons::draw(ui.painter(), note, "note", t.counter_text);
+        icons::draw(ui.painter(), note, "note", t.group_text);
     }
     // The value fills the box and ends at `right`, under the numbers above it, however narrow its digits are.
     let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight).with_main_align(egui::Align::Max);
@@ -1152,7 +1187,15 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, [left, right]: [f32; 2], y: f32,
     c.spacing_mut().button_padding.x = 8.0;
     c.style_mut().override_font_id = Some(regular(TEMPO_SIZE));
     let v = c.visuals_mut();
-    v.override_text_color = Some(t.counter_text);
+    v.override_text_color = Some(t.group_text);
+    let field = crate::theme::group_field(&t);
+    v.text_edit_bg_color = Some(field);
+    // The outline only has to show on the field, not on the panels, whose colour is picked apart from the toolbars'.
+    [v.panel_fill, v.window_fill, v.extreme_bg_color] = [field; 3];
+    // The caret can vanish there too.
+    if crate::theme::contrast_ratio(v.text_cursor.stroke.color, field) < 3.0 {
+        v.text_cursor.stroke.color = t.group_text;
+    }
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
         w.weak_bg_fill = Color32::TRANSPARENT;
         w.bg_stroke = Stroke::NONE;
@@ -1270,6 +1313,67 @@ mod tests {
             assert_eq!(wide("Nudge", 60.0), wide("Nudge", f32::INFINITY));
         });
         output.textures_delta.clear();
+    }
+
+    /// The tempo reads while it is typed too, when a colour is picked for the toolbars, the panels or both. The caret
+    /// and the field's outline show as well.
+    #[test]
+    fn a_tempo_being_typed_reads_with_custom_colours() {
+        use craft_theme::{ColorToken, Mode};
+        let _palette = crate::theme::lock_test_palette();
+        for (mode, far, strong) in [(Mode::Dark, 255, Color32::from_rgb(255, 128, 255)), (Mode::Light, 0, Color32::from_rgb(0, 0, 255))] {
+            let (far, ink) = (Color32::from_gray(far), Color32::from_gray(255 - far));
+            let panels = [(ColorToken::SurfacePanel, far), (ColorToken::TextNormal, ink), (ColorToken::TextMuted, ink)];
+            let both = |c| [(ColorToken::SurfacePanel, c), (ColorToken::SurfaceChrome, c)];
+            for picks in [&panels[..], &[(ColorToken::SurfaceChrome, far)], &both(strong), &both(far)] {
+                let mut look = crate::look::CustomLook::default();
+                for (token, color) in picks {
+                    look.set(mode, *token, Some(*color));
+                }
+                let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+                let mut harness =
+                    Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(300.0, 60.0)).build_ui_state(
+                        |ui, app: &mut SoundApp| {
+                            crate::theme::set_custom_look(&look);
+                            crate::theme::apply(ui.ctx(), mode == Mode::Light);
+                            tempo_value(app, ui, [20.0, 200.0], 30.0, 120.0);
+                        },
+                        app,
+                    );
+                harness.run_steps(2);
+                harness.get_by_label("Tempo (BPM)").click();
+                harness.run_steps(3);
+                // The caret at the end, so that no selection covers the field.
+                harness.key_press(egui::Key::End);
+                harness.run_steps(1);
+                let value = Tokens::current().group_text;
+                let shapes = &harness.output().shapes;
+                let typed = shapes.iter().rposition(|s| matches!(&s.shape, egui::Shape::Text(s) if s.galley.text().starts_with("120"))).unwrap();
+                let middle = shapes[typed].shape.visual_bounding_rect().center();
+                let field = shapes[..typed].iter().rev().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill.is_opaque() && r.rect.contains(middle) => Some(r.fill),
+                    _ => None,
+                });
+                crate::theme::set_custom_look(&crate::look::CustomLook::default());
+                let field = field.expect("the field's fill");
+                let caret = harness.ctx.global_style().visuals.text_cursor.stroke.width;
+                let caret = shapes[typed..].iter().find_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { stroke, .. } if stroke.width == caret => Some(stroke.color),
+                    _ => None,
+                });
+                let edge = shapes[..typed].iter().rev().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.rect.contains(middle) => Some(r.stroke.color),
+                    _ => None,
+                });
+                let ratio = crate::theme::contrast_ratio(edge.expect("the field's outline"), field);
+                assert!(ratio >= 3.0, "{mode:?} {picks:?}: the outline of {field:?} is {ratio:.2} to 1");
+                let ratio = crate::theme::contrast_ratio(caret.expect("the caret"), field);
+                assert!(ratio >= 3.0, "{mode:?} {picks:?}: the caret on {field:?} is {ratio:.2} to 1");
+                let ratio = crate::theme::contrast_ratio(value, field);
+                assert!(ratio >= 4.5, "{mode:?} {picks:?}: {value:?} on {field:?} is {ratio:.2} to 1");
+            }
+        }
+        crate::theme::apply(&egui::Context::default(), false);
     }
 
     /// Builds a compact Grid/Nudge toolbar test harness.
