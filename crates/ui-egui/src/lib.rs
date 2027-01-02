@@ -260,6 +260,9 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Preferences › Operation › Link Record and Play Faders: one fader level for recording and
+    /// playback. Off by default: an armed audio track has its own record level.
+    pub link_record_play_faders: bool,
     /// Loop Record also copies each take but the last to a new playlist (Preferences › Operation › Create New
     /// Playlists when Loop Recording). Off by default: the takes stay in the Clip List, with only
     /// the last on the track.
@@ -450,6 +453,7 @@ impl Default for UiState {
             insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            link_record_play_faders: false,
             loop_record_new_playlists: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
@@ -660,6 +664,17 @@ pub enum Gesture {
         fade_in: bool,
         to: Samples,
     },
+    /// The Smart Tool moving a lane's automation up or down, all of it or what is selected.
+    TrimAutomation {
+        track: TrackId,
+        param: soundcraft_model::AutoParam,
+        range: Option<soundcraft_time::Range>,
+        /// What was pressed: the drag ends when something else is in its place.
+        was: Option<edit_window::TrimSource>,
+        /// Where the press was, down the window.
+        from: f32,
+        delta: f32,
+    },
     /// A crossfade pulled out from the boundary between two clips that touch.
     Crossfade {
         track: TrackId,
@@ -680,6 +695,8 @@ pub enum Gesture {
     Fader {
         track: TrackId,
         start_db: f32,
+        /// Pressed on the record level of a record-enabled audio track: the drag sets that level, not the play level.
+        record: bool,
     },
     SendFader {
         track: TrackId,
@@ -963,6 +980,18 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// The input opened first with the output (at launch, Apply or Reconnect) and the system
+    /// default input has not been checked against it since: with no input chosen, the first record
+    /// or monitor reopens the input when the default is another device now (see
+    /// `SoundApp::recheck_default_input`).
+    default_input_unchecked: bool,
+    /// The tuner, shown with no track or take asking, has looked at that default for itself: it
+    /// does not ask again while it is shown, and the record's check stays due
+    /// (`default_input_unchecked`).
+    default_input_tuner_checked: bool,
+    /// What the status line said for want of an audio input, to go once an input opens (see
+    /// `SoundApp::input_back`).
+    input_problem: Option<String>,
     /// When the audio devices were last reopened automatically after a device reset, so a device
     /// that keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by
     /// a user's open (Apply, Reconnect).
@@ -1099,6 +1128,11 @@ pub struct SoundApp {
     copy_to_send_status: Option<String>,
     /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
     save_note: Option<String>,
+    /// The last unread-settings notice from a stems export. A later successful
+    /// export may clear it only if nothing else has been announced since.
+    stems_note: Option<(u64, String)>,
+    /// Unread plugin names held for the completion of a background Bounce Mix.
+    bounce_settings_warning: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
@@ -1445,6 +1479,9 @@ pub struct SoundApp {
     /// Tests stand in for the player's live instances: the state generation they were made for.
     #[cfg(test)]
     live_generation_fixture: Option<u64>,
+    /// Tests read the session a player opened on a device (Apply, Reconnect) started with.
+    #[cfg(test)]
+    opened_player_session: Option<std::sync::Arc<soundcraft_model::Session>>,
     /// Instrument parameters changed in their editors that the session also holds (set by
     /// command): stored with the instrument's state (see `store_plugin_states`), or by
     /// `mix.insert_params` when a due capture returns no state. Each entry remembers the
